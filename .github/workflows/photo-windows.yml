@@ -1,0 +1,52 @@
+name: Wanderer photo Worker (Windows x64, no publish)
+
+on:
+  push:
+    branches: [ci/photo-worker-windows]
+
+permissions:
+  contents: read
+
+jobs:
+  static-compatibility:
+    if: github.repository == 'slothful-vassal/wanderer'
+    runs-on: windows-2025
+    timeout-minutes: 35
+    env:
+      NATIVE_TARGET: windows/amd64
+      DEV_REF: c41f46f2dc4ed5ac92618bc469cd431b9233992d
+      GOENV: 'off'
+      GOWORK: 'off'
+      GOTOOLCHAIN: local
+      GOFLAGS: -mod=readonly -p=2
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Verify native Windows Go target
+        id: native_go_windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./probes/photo-windows.ps1 -Phase NativeGo
+      - name: Extract and verify native Windows packages
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./probes/photo-windows.ps1 -Phase Packages
+      - name: Build and check native Windows Worker CLI
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CGO_ENABLED: '1'
+        run: ./probes/photo-windows.ps1 -Phase Worker
+      - name: Build exact Dev PocketBase ancestor on Windows (do not run)
+        # Run even when Worker setup or the Worker probe failed; keep both outcomes.
+        if: ${{ !cancelled() && steps.native_go_windows.outcome == 'success' }}
+        shell: pwsh
+        env:
+          CGO_ENABLED: '0'
+        run: ./probes/photo-windows.ps1 -Phase Dev

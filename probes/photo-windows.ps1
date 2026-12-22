@@ -35,6 +35,28 @@ function Assert-PackageSearchPaths([string]$Pkgconf, [string]$Option, [string]$F
     }
 }
 
+function Assert-VipsRelocation([string]$Pkgconf, [string]$Root) {
+    foreach ($module in 'vips', 'glib-2.0', 'gio-2.0', 'gobject-2.0') {
+        $prefix = Invoke-Checked $Pkgconf --variable=prefix $module
+        if (!$prefix -or [IO.Path]::GetFullPath($prefix) -ine $Root) {
+            throw "pkgconf did not relocate $module into the verified package"
+        }
+    }
+    Assert-PackageSearchPaths $Pkgconf '--cflags-only-I' '-I' $Root
+    Assert-PackageSearchPaths $Pkgconf '--libs-only-L' '-L' $Root
+}
+
+function Get-PatchedGlibPc([string]$Text) {
+    $fields = [regex]::Matches($Text, '(?m)^Libs:[^\r\n]*')
+    if ($fields.Count -ne 1 -or
+        $fields[0].Value -cnotmatch '^Libs:[ \t]+-L\$\{libdir\}[ \t]+-lglib-2\.0[ \t]+-lintl[ \t]*$') {
+        throw 'Unexpected public Libs field in pinned glib-2.0.pc'
+    }
+    $field = $fields[0]
+    $intl = [regex]::Match($field.Value, '[ \t]+-lintl(?=[ \t]*$)')
+    return $Text.Remove($field.Index + $intl.Index, $intl.Length)
+}
+
 function Test-StartupModules([string]$Worker, [string]$DllDir, [string]$Scratch) {
     # Same minimal environment as photo-platform.go on Windows. Keep stdin
     # open so the Worker waits before vips_init; this is a loader snapshot,
@@ -187,29 +209,58 @@ switch ($Phase) {
         $env:Path = "$gccBin;$($pkg[0].DirectoryName);$system"
         $env:PKG_CONFIG = 'pkgconf.exe'
         $env:CC = $gcc
+        $pc = $pkg[0].FullName
+        $glibPc = Join-Path $lib 'pkgconfig/glib-2.0.pc'
+        $originalGlibPc = Join-Path $work 'glib-2.0.pc.original'
+        # A byte-preserving text mapping also keeps the original line endings.
+        $pcEncoding = [Text.Encoding]::Latin1
 
         if ($Phase -eq 'Packages') {
-            $pc = $pkg[0].FullName
             if ((Invoke-Checked $pc --version) -ne '3.0.11') { throw 'Unexpected pkgconf version' }
             Invoke-Checked $pc --atleast-version=8.16 vips
             if ((Invoke-Checked $pc --modversion vips) -ne '8.19.0') { throw 'Unexpected libvips version' }
-            foreach ($module in 'vips', 'glib-2.0', 'gio-2.0', 'gobject-2.0') {
-                $prefix = Invoke-Checked $pc --variable=prefix $module
-                if (!$prefix -or [IO.Path]::GetFullPath($prefix) -ine $vips) {
-                    throw "pkgconf did not relocate $module into the verified package"
-                }
-            }
-            Assert-PackageSearchPaths $pc '--cflags-only-I' '-I' $vips
-            Assert-PackageSearchPaths $pc '--libs-only-L' '-L' $vips
+            Assert-VipsRelocation $pc $vips
             Write-Host 'PASS native pkgconf 3.0.11 and libvips WEB 8.19.0 package layout and relocation'
+
+            # Match cgo's dynamic queries. Keep a separate original and edit
+            # only the freshly extracted working .pc, in place for relocation.
+            $cflags = (Invoke-Checked $pc --cflags '--' vips) -join ' '
+            $libs = ((Invoke-Checked $pc --libs '--' vips) -join ' ').Trim()
+            $intl = [regex]::Matches($libs, '[ \t]*(?<!\S)-lintl(?!\S)')
+            if ($intl.Count -ne 1) {
+                throw 'Expected exactly one -lintl in the original dynamic vips link flags'
+            }
+            $expectedLibs = $libs.Remove($intl[0].Index, $intl[0].Length).Trim()
+            Copy-Item -LiteralPath $glibPc -Destination $originalGlibPc
+            $patched = Get-PatchedGlibPc ($pcEncoding.GetString([IO.File]::ReadAllBytes($originalGlibPc)))
+            [IO.File]::WriteAllBytes($glibPc, $pcEncoding.GetBytes($patched))
+
+            Assert-VipsRelocation $pc $vips
+            $patchedCflags = (Invoke-Checked $pc --cflags '--' vips) -join ' '
+            $patchedLibs = ((Invoke-Checked $pc --libs '--' vips) -join ' ').Trim()
+            if (![string]::Equals($patchedCflags, $cflags, [StringComparison]::Ordinal) -or
+                ![string]::Equals($patchedLibs, $expectedLibs, [StringComparison]::Ordinal)) {
+                throw 'Expected only -lintl to disappear from the dynamic vips link flags'
+            }
+            Write-Host 'PASS pinned GLib public Libs: removed only -lintl from dynamic vips flags; cflags and relocation unchanged'
+
             # Upstream ships COFF import archives as lib*.lib. Give GNU ld
-            # its -l names on a separate search path, without editing the SDK.
+            # its -l names on a separate search path, without editing the archives.
             New-Item -ItemType Directory -Path $imports | Out-Null
             foreach ($import in Get-ChildItem -LiteralPath $lib -File -Filter 'lib*.lib') {
                 Copy-Item -LiteralPath $import.FullName -Destination (Join-Path $imports "$($import.BaseName).dll.a")
             }
             Add-Content -LiteralPath $env:GITHUB_ENV -Value "PHOTO_WINDOWS_WORK=$work"
         } else {
+            $patched = Get-PatchedGlibPc ($pcEncoding.GetString([IO.File]::ReadAllBytes($originalGlibPc)))
+            $actual = $pcEncoding.GetString([IO.File]::ReadAllBytes($glibPc))
+            if (![string]::Equals($actual, $patched, [StringComparison]::Ordinal)) {
+                throw 'Expected patched GLib pkg-config working copy from Packages'
+            }
+            Assert-VipsRelocation $pc $vips
+            $libs = (Invoke-Checked $pc --libs '--' vips) -join ' '
+            if ($libs -cmatch '(?<!\S)-lintl(?!\S)') { throw 'Unexpected -lintl in Worker dynamic vips link flags' }
+
             Set-Location (Join-Path $PSScriptRoot '../db/photo-worker')
             Invoke-Checked $go mod download
             $env:GOPROXY = 'off'
