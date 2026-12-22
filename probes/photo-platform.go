@@ -280,10 +280,10 @@ func probe(worker, dllDir string) error {
 }
 
 func main() {
-	dllDir := flag.String("dll-dir", "", "absolute UCRT64 bin directory (Windows only)")
+	dllDir := flag.String("dll-dir", "", "absolute verified libvips bin directory (Windows only)")
 	flag.Parse()
 	if flag.NArg() != 1 || (runtime.GOOS == "windows" && !filepath.IsAbs(*dllDir)) {
-		fmt.Fprintln(os.Stderr, "usage: photo-platform [-dll-dir <UCRT64 bin>] <worker binary>")
+		fmt.Fprintln(os.Stderr, "usage: photo-platform [-dll-dir <libvips bin>] <worker binary>")
 		os.Exit(2)
 	}
 	worker, err := filepath.Abs(flag.Arg(0))

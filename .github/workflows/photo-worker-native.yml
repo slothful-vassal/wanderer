@@ -14,9 +14,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-24.04
+          - runner: ubuntu-26.04
             arch: amd64
-          - runner: ubuntu-24.04-arm
+          - runner: ubuntu-26.04-arm
             arch: arm64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
@@ -88,9 +88,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-24.04
+          - runner: ubuntu-26.04
             target: linux/amd64
-          - runner: macos-15
+          - runner: ubuntu-26.04-arm
+            target: linux/arm64
+          - runner: macos-26
             target: darwin/arm64
           - runner: windows-2025
             target: windows/amd64
@@ -98,7 +100,6 @@ jobs:
     timeout-minutes: 35
     defaults:
       run:
-        # On Windows this is Git Bash, not WSL or the MSYS2 build shell.
         shell: bash
     env:
       NATIVE_TARGET: ${{ matrix.target }}
@@ -118,65 +119,55 @@ jobs:
           cache: false
       - name: Verify native Go target
         id: native_go
+        if: runner.os != 'Windows'
         run: |
           test "$(go env GOHOSTOS)/$(go env GOHOSTARCH)" = "$NATIVE_TARGET"
           test "$(go env GOOS)/$(go env GOARCH)" = "$NATIVE_TARGET"
           case "$NATIVE_TARGET:$(uname -s):$(uname -m)" in
-            linux/amd64:Linux:x86_64|darwin/arm64:Darwin:arm64|windows/amd64:MINGW*:x86_64) ;;
+            linux/amd64:Linux:x86_64|linux/arm64:Linux:aarch64|darwin/arm64:Darwin:arm64) ;;
             *) echo 'wrong runner or shell architecture' >&2; exit 1 ;;
           esac
           go version
+      - name: Verify native Windows Go target
+        id: native_go_windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./probes/photo-windows.ps1 -Phase NativeGo
       - name: Install Linux development packages
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc pkgconf libvips-dev
+          dpkg-query -W -f='${Package} ${Version}\n' libvips-dev
       - name: Install Apple Silicon development packages
         if: runner.os == 'macOS'
-        run: brew install vips pkgconf
-      - name: Install Windows UCRT64 development packages
-        if: runner.os == 'Windows'
-        shell: pwsh
         run: |
-          $pacman = 'C:\msys64\usr\bin\pacman.exe'
-          # A core update can end the MSYS2 session. Each invocation is a fresh process.
-          & $pacman -Syu --noconfirm
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $pacman -Syu --noconfirm --needed mingw-w64-ucrt-x86_64-gcc `
-            mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-libvips
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $pacman -Q mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-libvips
+          brew install vips pkgconf
+          brew list --versions vips
       - name: Verify native libvips development and runtime setup
+        if: runner.os != 'Windows'
         run: |
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            ucrt=/c/msys64/ucrt64
-            test -f "$ucrt/include/vips/vips.h"
-            test -f "$ucrt/lib/libvips.dll.a"
-            test -f "$ucrt/bin/libvips-42.dll"
-            test -f "$ucrt/lib/pkgconfig/vips.pc"
-            test "$("$ucrt/bin/gcc.exe" -dumpmachine)" = x86_64-w64-mingw32
-            test -x "$ucrt/bin/pkgconf.exe"
-            export PATH="$ucrt/bin:$PATH"
-            export PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR='C:/msys64/ucrt64/lib/pkgconfig;C:/msys64/ucrt64/share/pkgconfig'
-            "$ucrt/bin/vips.exe" --version
-            gcc --version | sed -n '1p'
-          elif [[ "$RUNNER_OS" == macOS ]]; then
+          if [[ "$RUNNER_OS" == macOS ]]; then
             test "$(brew --prefix)" = /opt/homebrew
             clang --version | sed -n '1p'
           else
             gcc --version | sed -n '1p'
           fi
-          pc=pkg-config
-          if [[ "$RUNNER_OS" == Windows ]]; then pc="$ucrt/bin/pkgconf.exe"; fi
-          "$pc" --atleast-version=8.15 vips
-          "$pc" --modversion vips
-          "$pc" --version
+          pkg-config --atleast-version=8.16 vips
+          pkg-config --modversion vips
+          pkg-config --version
+      - name: Extract and verify native Windows packages
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./probes/photo-windows.ps1 -Phase Packages
       - name: Prepare and verify Worker modules
+        if: runner.os != 'Windows'
         working-directory: db/photo-worker
         run: |
           go mod download
           GOPROXY=off go mod verify
       - name: Build and check static Worker CLI
+        if: runner.os != 'Windows'
         working-directory: db/photo-worker
         env:
           CGO_ENABLED: '1'
@@ -184,16 +175,9 @@ jobs:
         run: |
           umask 077
           work=$(mktemp -d "$(cd "$RUNNER_TEMP" && pwd)/photo-worker.XXXXXXXX")
-          args=()
           case "$RUNNER_OS" in
             macOS)
               export CC=clang CGO_CFLAGS_ALLOW='-Xpreprocessor'
-              ;;
-            Windows)
-              export PATH="/c/msys64/ucrt64/bin:$PATH"
-              export CC=gcc.exe PKG_CONFIG=pkgconf.exe PKG_CONFIG_PATH=
-              export PKG_CONFIG_LIBDIR='C:/msys64/ucrt64/lib/pkgconfig;C:/msys64/ucrt64/share/pkgconfig'
-              args=(-dll-dir 'C:/msys64/ucrt64/bin')
               ;;
             Linux) export CC=gcc ;;
           esac
@@ -203,7 +187,13 @@ jobs:
           go test -count=1 -timeout 3m ./... -run '^(TestJPEGOrientsOnceAndStripsPrivateMetadata|TestPNGDepthAlphaMetadataAndVariants|TestEmbeddedICCConvertedAndStripped)$'
           CGO_ENABLED=0 go vet ../../probes/photo-platform.go
           CGO_ENABLED=0 go build -trimpath -o "$work/photo-check$suffix" ../../probes/photo-platform.go
-          "$work/photo-check$suffix" "${args[@]}" "$work/photo-worker$suffix"
+          "$work/photo-check$suffix" "$work/photo-worker$suffix"
+      - name: Build and check native Windows Worker CLI
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CGO_ENABLED: '1'
+        run: ./probes/photo-windows.ps1 -Phase Worker
       - name: Build exact Dev PocketBase ancestor (do not run)
         # Run even when Worker setup or the Worker probe failed; keep both outcomes.
         if: ${{ !cancelled() && steps.native_go.outcome == 'success' }}
@@ -222,3 +212,9 @@ jobs:
           export GOPROXY=off
           go mod verify
           go build -buildvcs=false -trimpath -o "$work/pocketbase$(go env GOEXE)" .
+      - name: Build exact Dev PocketBase ancestor on Windows (do not run)
+        if: ${{ !cancelled() && steps.native_go_windows.outcome == 'success' }}
+        shell: pwsh
+        env:
+          CGO_ENABLED: '0'
+        run: ./probes/photo-windows.ps1 -Phase Dev
