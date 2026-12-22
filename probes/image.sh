@@ -42,7 +42,12 @@ grep -aFq -- "-X pocketbase/routes.wandererVersion=$version" "$work/pocketbase"
 docker run --pull=never --rm --network none --read-only --entrypoint /bin/sh "$image" -ec '
   /curl --version
   /usr/local/bin/pmtiles version
-  dpkg-query -W libvips42t64
+  if [ -f /etc/alpine-release ]; then
+    apk --no-network --repositories-file /dev/null info --exists vips
+    apk --no-network --repositories-file /dev/null list --installed vips
+  else
+    dpkg-query -W libvips42t64
+  fi
   ldd /usr/local/bin/photo-worker
   /usr/local/bin/photo-worker --init-probe
 ' > "$work/runtime.txt"

@@ -90,10 +90,9 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 # ==========================================
 # 4. BUILD PHOTO WORKER (native target CGO)
 # ==========================================
-FROM golang:1.26-trixie@sha256:b2c8c53becd3d01a624909c470eb30447fd04bbdd6785b24dfc6ec9842f73045 AS photo-toolchain
+FROM golang:1.26-alpine3.23@sha256:23f198931d4bd83b4f5a613bd75656257ae8bf832dcbc2db80e1050b5219ca2a AS photo-toolchain
 ENV GOENV=off GOWORK=off GOTOOLCHAIN=local CGO_ENABLED=1
-RUN apt-get update && apt-get install -y --no-install-recommends libvips-dev pkg-config \
-    && rm -rf /var/lib/apt/lists/*
+RUN apk add --no-cache gcc musl-dev pkgconf vips-dev bash
 WORKDIR /app/photo-worker
 
 FROM photo-toolchain AS photo-build
@@ -108,12 +107,11 @@ RUN --network=none \
     && GOPROXY=off go build -mod=readonly -trimpath -ldflags="-s -w" -o /photo-worker .
 
 # ==========================================
-# 5. FINAL IMAGE (native Debian runtime)
+# 5. FINAL IMAGE (native Alpine runtime)
 # ==========================================
-FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+FROM alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2
 
-RUN apt-get update && apt-get install -y --no-install-recommends libvips42t64 \
-    && rm -rf /var/lib/apt/lists/*
+RUN apk add --no-cache vips
 
 WORKDIR /
 
