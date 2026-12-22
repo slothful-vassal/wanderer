@@ -80,3 +80,145 @@ jobs:
             --mount "type=bind,src=$PWD/db,dst=/app,readonly" "$TOOLCHAIN" \
             bash -euc 'cd /app; go mod download; cd photo-worker; go mod download'
           bash probes/modules.sh "$TOOLCHAIN" db "$work/mod" "$work/cache"
+
+  static-compatibility:
+    if: github.repository == 'slothful-vassal/wanderer'
+    name: Static CLI (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: linux/amd64
+          - runner: macos-15
+            target: darwin/arm64
+          - runner: windows-2025
+            target: windows/amd64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    defaults:
+      run:
+        # On Windows this is Git Bash, not WSL or the MSYS2 build shell.
+        shell: bash
+    env:
+      NATIVE_TARGET: ${{ matrix.target }}
+      DEV_REF: c41f46f2dc4ed5ac92618bc469cd431b9233992d
+      GOENV: 'off'
+      GOWORK: 'off'
+      GOTOOLCHAIN: local
+      GOFLAGS: -mod=readonly -p=2
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Verify native Go target
+        id: native_go
+        run: |
+          test "$(go env GOHOSTOS)/$(go env GOHOSTARCH)" = "$NATIVE_TARGET"
+          test "$(go env GOOS)/$(go env GOARCH)" = "$NATIVE_TARGET"
+          case "$NATIVE_TARGET:$(uname -s):$(uname -m)" in
+            linux/amd64:Linux:x86_64|darwin/arm64:Darwin:arm64|windows/amd64:MINGW*:x86_64) ;;
+            *) echo 'wrong runner or shell architecture' >&2; exit 1 ;;
+          esac
+          go version
+      - name: Install Linux development packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc pkgconf libvips-dev
+      - name: Install Apple Silicon development packages
+        if: runner.os == 'macOS'
+        run: brew install vips pkgconf
+      - name: Install Windows UCRT64 development packages
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $pacman = 'C:\msys64\usr\bin\pacman.exe'
+          # A core update can end the MSYS2 session. Each invocation is a fresh process.
+          & $pacman -Syu --noconfirm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $pacman -Syu --noconfirm --needed mingw-w64-ucrt-x86_64-gcc `
+            mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-libvips
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $pacman -Q mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-libvips
+      - name: Verify native libvips development and runtime setup
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            ucrt=/c/msys64/ucrt64
+            test -f "$ucrt/include/vips/vips.h"
+            test -f "$ucrt/lib/libvips.dll.a"
+            test -f "$ucrt/bin/libvips-42.dll"
+            test -f "$ucrt/lib/pkgconfig/vips.pc"
+            test "$("$ucrt/bin/gcc.exe" -dumpmachine)" = x86_64-w64-mingw32
+            test -x "$ucrt/bin/pkgconf.exe"
+            export PATH="$ucrt/bin:$PATH"
+            export PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR='C:/msys64/ucrt64/lib/pkgconfig;C:/msys64/ucrt64/share/pkgconfig'
+            "$ucrt/bin/vips.exe" --version
+            gcc --version | sed -n '1p'
+          elif [[ "$RUNNER_OS" == macOS ]]; then
+            test "$(brew --prefix)" = /opt/homebrew
+            clang --version | sed -n '1p'
+          else
+            gcc --version | sed -n '1p'
+          fi
+          pc=pkg-config
+          if [[ "$RUNNER_OS" == Windows ]]; then pc="$ucrt/bin/pkgconf.exe"; fi
+          "$pc" --atleast-version=8.15 vips
+          "$pc" --modversion vips
+          "$pc" --version
+      - name: Prepare and verify Worker modules
+        working-directory: db/photo-worker
+        run: |
+          go mod download
+          GOPROXY=off go mod verify
+      - name: Build and check static Worker CLI
+        working-directory: db/photo-worker
+        env:
+          CGO_ENABLED: '1'
+          GOPROXY: 'off'
+        run: |
+          umask 077
+          work=$(mktemp -d "$(cd "$RUNNER_TEMP" && pwd)/photo-worker.XXXXXXXX")
+          args=()
+          case "$RUNNER_OS" in
+            macOS)
+              export CC=clang CGO_CFLAGS_ALLOW='-Xpreprocessor'
+              ;;
+            Windows)
+              export PATH="/c/msys64/ucrt64/bin:$PATH"
+              export CC=gcc.exe PKG_CONFIG=pkgconf.exe PKG_CONFIG_PATH=
+              export PKG_CONFIG_LIBDIR='C:/msys64/ucrt64/lib/pkgconfig;C:/msys64/ucrt64/share/pkgconfig'
+              args=(-dll-dir 'C:/msys64/ucrt64/bin')
+              ;;
+            Linux) export CC=gcc ;;
+          esac
+          suffix=$(go env GOEXE)
+          go build -trimpath -o "$work/photo-worker$suffix" .
+          go vet ./...
+          go test -count=1 -timeout 3m ./... -run '^(TestJPEGOrientsOnceAndStripsPrivateMetadata|TestPNGDepthAlphaMetadataAndVariants|TestEmbeddedICCConvertedAndStripped)$'
+          CGO_ENABLED=0 go vet ../../probes/photo-platform.go
+          CGO_ENABLED=0 go build -trimpath -o "$work/photo-check$suffix" ../../probes/photo-platform.go
+          "$work/photo-check$suffix" "${args[@]}" "$work/photo-worker$suffix"
+      - name: Build exact Dev PocketBase ancestor (do not run)
+        # Run even when Worker setup or the Worker probe failed; keep both outcomes.
+        if: ${{ !cancelled() && steps.native_go.outcome == 'success' }}
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          umask 077
+          test "$(git rev-parse "$DEV_REF^{commit}")" = "$DEV_REF"
+          git merge-base --is-ancestor "$DEV_REF" HEAD
+          printf 'Dev commit: %s\n' "$DEV_REF"
+          work=$(mktemp -d "$(cd "$RUNNER_TEMP" && pwd)/photo-dev.XXXXXXXX")
+          git archive "$DEV_REF" db | tar -xf - -C "$work"
+          cd "$work/db"
+          test ! -e photo-worker
+          go mod download
+          export GOPROXY=off
+          go mod verify
+          go build -buildvcs=false -trimpath -o "$work/pocketbase$(go env GOEXE)" .
