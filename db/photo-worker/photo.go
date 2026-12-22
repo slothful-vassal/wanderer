@@ -1,5 +1,4 @@
-// The photo worker converts controlled, static local test images. It is not
-// an upload validator, a general animation detector, or a migration.
+// Scratch-only worker experiment, not an upload validator.
 package main
 
 import (
@@ -48,7 +47,7 @@ type Result struct {
 	Outputs     []Output `json:"outputs"`
 }
 
-// Convert runs one job after Startup. The sink only collects encoded data;
+// Convert runs one job after Startup. The sink only collects image data;
 // nothing leaves the worker until every requested output succeeds.
 func Convert(src []byte, variants bool, publish func(string, []byte) error) (Result, error) {
 	res := Result{InputBytes: len(src), Outputs: []Output{}}
@@ -56,33 +55,58 @@ func Convert(src []byte, variants bool, publish func(string, []byte) error) (Res
 		return res, fmt.Errorf("input must be between 1 and %d bytes", MaxBytes)
 	}
 	format := vips.DetermineImageType(src)
-	switch format {
-	case vips.ImageTypeJPEG:
-	case vips.ImageTypePNG:
-		// libpng may expose an APNG as a still. Conservatively reject
-		// the mandatory animation marker anywhere rather than parsing
-		// container chunks. This can also skip a static fixture.
-		if bytes.Contains(src, []byte("acTL")) {
-			return res, ErrAnimated
-		}
-	case vips.ImageTypeWEBP:
-		// Also covers single-frame animations not reported as multipage.
-		if bytes.Contains(src, []byte("ANIM")) {
-			return res, ErrAnimated
-		}
-	default:
-		return res, errors.New("only static JPEG, PNG and WebP are accepted")
-	}
-
 	start := time.Now()
+	var d detection
+	var err error
+	var img *vips.ImageRef
 	params := vips.NewImportParams()
 	params.AutoRotate.Set(false)
 	params.Access.Set(vips.AccessRandom)
-	img, err := vips.LoadImageFromBuffer(src, params)
-	if err != nil {
-		return res, fmt.Errorf("load: %w", err)
+	switch format {
+	case vips.ImageTypeJPEG:
+	case vips.ImageTypePNG:
+		d, err = pngDetection(src)
+	case vips.ImageTypeWEBP:
+		// The static loader defaults to one page. Reuse that load for a still.
+		img, err = vips.LoadImageFromBuffer(src, params)
+		if err != nil {
+			return res, fmt.Errorf("load WebP header: %w", err)
+		}
+		defer img.Close()
+		d, err = webpDetection(img)
+	default:
+		return res, errors.New("only static JPEG, PNG and WebP are accepted")
 	}
-	defer img.Close()
+	if err != nil {
+		return res, err
+	}
+	if d.animated {
+		if variants {
+			return res, ErrAnimated
+		}
+		if err := validateAnimation(src, format, d); err != nil {
+			return res, err
+		}
+		suffix := "png"
+		if format == vips.ImageTypeWEBP {
+			suffix = "webp"
+		}
+		name := "full." + suffix
+		if err := publish(name, src); err != nil {
+			return res, fmt.Errorf("publish %s: %w", name, err)
+		}
+		res.InputWidth, res.InputHeight = d.w, d.h
+		res.Outputs = append(res.Outputs, Output{name, suffix, d.w, d.h, 0, len(src), Millis(start)})
+		return res, nil
+	}
+
+	if img == nil {
+		img, err = vips.LoadImageFromBuffer(src, params)
+		if err != nil {
+			return res, fmt.Errorf("load: %w", err)
+		}
+		defer img.Close()
+	}
 	res.InputWidth, res.InputHeight, res.Orientation = img.Width(), img.Height(), img.Orientation()
 	if img.Pages() > 1 {
 		return res, ErrAnimated

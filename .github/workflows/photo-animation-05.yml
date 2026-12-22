@@ -1,0 +1,152 @@
+name: Photo animation 0.5 positive probe
+
+on:
+  push:
+    branches: [ci/photo-animation-05]
+
+permissions:
+  contents: read
+
+env:
+  GOENV: 'off'
+  GOWORK: 'off'
+  GOTOOLCHAIN: local
+  GOTELEMETRY: 'off'
+  GOFLAGS: -mod=readonly -p=2
+
+jobs:
+  linux:
+    if: github.repository == 'slothful-vassal/wanderer'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-26.04
+            arch: amd64
+          - runner: ubuntu-26.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    env:
+      NATIVE_TARGET: linux/${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Install native compiler and libvips
+        run: |
+          . /etc/os-release
+          test "$ID:$VERSION_ID" = ubuntu:26.04
+          git rev-parse HEAD 'HEAD^{tree}'
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc pkgconf libvips-dev
+          dpkg-query -W libvips-dev
+      - name: Check native CLI
+        run: bash probes/animation05/native.sh
+
+  alpine:
+    if: github.repository == 'slothful-vassal/wanderer'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-26.04
+            arch: amd64
+            machine: x86_64
+          - runner: ubuntu-26.04-arm
+            arch: arm64
+            machine: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      ARCH: ${{ matrix.arch }}
+      MACHINE: ${{ matrix.machine }}
+      IMAGE: wanderer-photo-animation-05:local
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Build the final image on the matching native runner
+        run: |
+          test "$(uname -m)" = "$MACHINE"
+          test "$(docker info --format '{{.Architecture}}')" = "$MACHINE"
+          test "$(go env GOHOSTOS)/$(go env GOHOSTARCH)" = "linux/$ARCH"
+          test "$(go env GOOS)/$(go env GOARCH)" = "linux/$ARCH"
+          git rev-parse HEAD 'HEAD^{tree}'
+          printf '%s  db/Dockerfile\n' bd86d7bc5d79dcc8086d207919330d571a47c423b0f2f625d5b30b55cd042b36 | sha256sum -c -
+          docker buildx version
+          docker buildx build --builder default --platform "linux/$ARCH" --load \
+            --build-arg "BUILDKIT_CACHE_MOUNT_NS=$IMAGE" \
+            --build-arg WANDERER_VERSION=0.0.0-photo-animation-05 --tag "$IMAGE" db/
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE")" = "linux/$ARCH"
+          docker image inspect --format 'image={{.Id}} target={{.Os}}/{{.Architecture}}' "$IMAGE"
+      - name: Check the final image CLI offline
+        run: |
+          umask 077
+          work=$(mktemp -d "$RUNNER_TEMP/photo-05.XXXXXXXX")
+          corpus="$PWD/probes/animation05/corpus"
+          (
+            cd db/photo-worker
+            go mod download
+            export GOPROXY=off
+            go mod verify
+            CGO_ENABLED=0 go build -trimpath -o "$work/check" ../../probes/animation05/check.go
+          )
+          timeout -k 10s 12m docker run --pull=never --rm --network=none \
+            --read-only --tmpfs /tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777 \
+            --user "$(id -u):$(id -g)" --cap-drop=ALL --security-opt no-new-privileges \
+            --cpus=2 --memory=512m --pids-limit=64 --env "MACHINE=$MACHINE" \
+            --mount "type=bind,src=$work/check,dst=/check,readonly" \
+            --mount "type=bind,src=$corpus,dst=/corpus,readonly" \
+            --entrypoint /bin/sh "$IMAGE" -euc '
+              test "$(uname -m)" = "$MACHINE"
+              printf "Alpine %s %s\n" "$(cat /etc/alpine-release)" "$MACHINE"
+              version=$(awk -F: '"'"'$1=="P"{p=$2} p=="vips" && $1=="V"{print $2}'"'"' /lib/apk/db/installed)
+              test -n "$version"
+              relation=$(apk version -t "$version" 8.16)
+              case "$relation" in "="|">") ;; *) exit 1 ;; esac
+              printf "libvips %s\n" "$version"
+              exec /check /usr/local/bin/photo-worker /corpus
+            '
+
+  windows:
+    if: github.repository == 'slothful-vassal/wanderer'
+    runs-on: windows-2025
+    timeout-minutes: 35
+    env:
+      NATIVE_TARGET: windows/amd64
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Verify native Windows x64 Go
+        shell: pwsh
+        run: |
+          git rev-parse HEAD 'HEAD^{tree}'
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot identify source checkout' }
+          $version = go env GOVERSION
+          if ($LASTEXITCODE -ne 0 -or $version -cnotmatch '^go1\.26\.[0-9]+$') {
+              throw 'Expected Go 1.26.x'
+          }
+          ./probes/photo-windows.ps1 -Phase NativeGo
+      - name: Check native CLI with the verified packages
+        shell: pwsh
+        run: ./probes/animation05/windows.ps1
