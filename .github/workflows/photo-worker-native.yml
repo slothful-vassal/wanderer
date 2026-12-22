@@ -1,0 +1,82 @@
+name: Wanderer split photo prototype (no publish)
+
+on:
+  push:
+    branches: [ci/photo-worker-native]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    if: github.repository == 'slothful-vassal/wanderer'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      ARCH: ${{ matrix.arch }}
+      VERSION: 0.0.0-photo-split
+      IMAGE: wanderer-photo-split-ci:local
+      TOOLCHAIN: wanderer-photo-split-ci:toolchain
+      MEILI: getmeili/meilisearch:v1.36.0
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify native runner tools and resources
+        shell: bash
+        run: |
+          case "$ARCH:$(uname -m)" in
+            amd64:x86_64) daemon_arch=x86_64 ;;
+            arm64:aarch64) daemon_arch=aarch64 ;;
+            *) echo 'wrong runner architecture' >&2; exit 1 ;;
+          esac
+          go version
+          readelf --version
+          python3 --version
+          docker buildx version
+          read -r actual_arch cpus memory < <(docker info --format '{{.Architecture}} {{.NCPU}} {{.MemTotal}}')
+          printf 'Docker daemon: %s, %s CPUs, %s bytes RAM\n' "$actual_arch" "$cpus" "$memory"
+          if [[ "$actual_arch" != "$daemon_arch" ]] || (( cpus < 4 || memory < 10 * 1024**3 )); then
+            echo 'expected a native daemon with 4 CPUs and RAM headroom above the 8 GiB test limit' >&2
+            exit 1
+          fi
+          df -h "$RUNNER_TEMP"
+          docker buildx inspect default
+      - name: Build and load on the matching native runner
+        shell: bash
+        run: |
+          docker buildx build --builder default --platform "linux/$ARCH" --load \
+            --build-arg "BUILDKIT_CACHE_MOUNT_NS=$IMAGE" \
+            --build-arg "WANDERER_VERSION=$VERSION" --tag "$IMAGE" db/
+          docker buildx build --builder default --platform "linux/$ARCH" --load \
+            --target photo-toolchain --tag "$TOOLCHAIN" db/
+      - name: Check ELF, linked versions and real offline photo CLI
+        shell: bash
+        run: |
+          bash probes/image.sh "$IMAGE" "$ARCH" "$VERSION" "$RUNNER_TEMP/photo-smoke"
+      - name: Check default and appended serve arguments on an internal network
+        shell: bash
+        run: |
+          docker pull --platform "linux/$ARCH" "$MEILI"
+          timeout -k 10s 130s bash probes/health.sh "$IMAGE" "$RUNNER_TEMP/serve-default" "$MEILI" default
+          timeout -k 10s 130s bash probes/health.sh "$IMAGE" "$RUNNER_TEMP/serve-origins" "$MEILI" origins
+      - name: Run focused tests, vet and full tests offline for both modules
+        shell: bash
+        run: |
+          umask 077
+          work=$(mktemp -d "$RUNNER_TEMP/photo-modules.XXXXXXXX")
+          mkdir "$work/mod" "$work/cache"
+          docker run --pull=never --rm --user "$(id -u):$(id -g)" \
+            --env HOME=/tmp --env GOPATH=/tmp/go --env GOMODCACHE=/gomod --env GOCACHE=/tmp/gocache \
+            --mount "type=bind,src=$work/mod,dst=/gomod" \
+            --mount "type=bind,src=$PWD/db,dst=/app,readonly" "$TOOLCHAIN" \
+            bash -euc 'cd /app; go mod download; cd photo-worker; go mod download'
+          bash probes/modules.sh "$TOOLCHAIN" db "$work/mod" "$work/cache"

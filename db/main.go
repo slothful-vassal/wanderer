@@ -6,8 +6,10 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/meilisearch/meilisearch-go"
@@ -68,6 +70,21 @@ func main() {
 	}
 
 	app := pocketbase.New()
+	photoDemo := commands.PhotoDemo()
+	app.RootCmd.AddCommand(photoDemo)
+	if cmd, _, _ := app.RootCmd.Find(os.Args[1:]); cmd == photoDemo {
+		// PocketBase.Start bootstraps the DB and does not return Cobra
+		// command errors. This isolated demo needs neither behaviour.
+		// PocketBase's custom error writer prints to stdout; keep JSONL pure.
+		app.RootCmd.SetErr(os.Stderr)
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		err := app.RootCmd.ExecuteContext(ctx)
+		cancel()
+		if err != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	client := initializeMeilisearch()
 
 	verifySettings()

@@ -63,6 +63,7 @@ chmod +x /tmp/pmtiles ;
 FROM --platform=$BUILDPLATFORM golang:1.26@sha256:9d2f36f06329b2a141b9db99ffa32765cf695ee57b813ca29e245e8670bcbfff AS build
 
 WORKDIR /app
+ENV GOENV=off GOWORK=off GOTOOLCHAIN=local
 
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
@@ -84,17 +85,41 @@ RUN --mount=type=cache,target=/go/pkg/mod \
         exit 1 ;; \
     esac; \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -ldflags="-s -w -X pocketbase/routes.wandererVersion=${WANDERER_VERSION}" -o /app/pocketbase
+    go build -mod=readonly -ldflags="-s -w -X pocketbase/routes.wandererVersion=${WANDERER_VERSION}" -o /app/pocketbase
 
 # ==========================================
-# 4. FINAL IMAGE (Target Specific: ARM or AMD)
+# 4. BUILD PHOTO WORKER (native target CGO)
 # ==========================================
-FROM scratch
+FROM golang:1.26-trixie@sha256:b2c8c53becd3d01a624909c470eb30447fd04bbdd6785b24dfc6ec9842f73045 AS photo-toolchain
+ENV GOENV=off GOWORK=off GOTOOLCHAIN=local CGO_ENABLED=1
+RUN apt-get update && apt-get install -y --no-install-recommends libvips-dev pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app/photo-worker
+
+FROM photo-toolchain AS photo-build
+COPY photo-worker/go.mod photo-worker/go.sum ./
+RUN go mod download && go mod verify
+COPY photo-worker/ ./
+ARG TARGETOS
+ARG TARGETARCH
+RUN --network=none \
+    --mount=type=cache,id=split-photo-build-${TARGETARCH},target=/root/.cache/go-build \
+    test "$(go env GOOS)/$(go env GOARCH)" = "${TARGETOS}/${TARGETARCH}" \
+    && GOPROXY=off go build -mod=readonly -trimpath -ldflags="-s -w" -o /photo-worker .
+
+# ==========================================
+# 5. FINAL IMAGE (native Debian runtime)
+# ==========================================
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+
+RUN apt-get update && apt-get install -y --no-install-recommends libvips42t64 \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /
 
 COPY --from=build /rootfs/ /
 COPY --from=build /app/pocketbase /pocketbase
+COPY --from=photo-build /photo-worker /usr/local/bin/photo-worker
 COPY --from=build /etc/ssl/certs /etc/ssl/certs
 COPY --from=download-curl /tmp/curl /curl
 COPY --from=download-pmtiles /tmp/pmtiles /usr/local/bin/pmtiles

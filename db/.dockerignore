@@ -16,3 +16,9 @@
 !templates
 !services
 !util
+!photo-worker/
+photo-worker/*
+!photo-worker/go.mod
+!photo-worker/go.sum
+!photo-worker/*.go
+photo-worker/*_test.go
